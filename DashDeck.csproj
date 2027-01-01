@@ -9,10 +9,16 @@
     <AssemblyName>DashDeck</AssemblyName>
     <RootNamespace>DashDeck</RootNamespace>
     <ApplicationIcon>Assets\DashDeck.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
-    <Content Include="Assets\DashDeck.svg" CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest"/>
     <Resource Include="Assets\DashDeck.png"/>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33"/>
     <PackageReference Include="NAudio" Version="2.2.1"/>

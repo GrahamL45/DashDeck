@@ -20,8 +20,10 @@ The overlay's FPS value is the Windows display/compositor rate, not a direct mea
 ## Requirements
 
 - Windows 10 or later, x64
-- WebView2 Runtime for the embedded SayoDevice configurator
-- FFmpeg on `PATH` for screen recording
+- The WebView2 Runtime for the embedded SayoDevice configurator
+- FFmpeg on `PATH` for screen recording (optional)
+
+The Windows release is a self-contained, single-file executable; it does not need an adjacent support folder. Native WPF components are extracted to a temporary per-user folder at launch. WebView2 is only needed when opening the SayoDevice page.
 
 Download the latest Windows executable from [GitHub Releases](https://github.com/GrahamL45/DashDeck/releases).
 
@@ -30,7 +32,7 @@ Download the latest Windows executable from [GitHub Releases](https://github.com
 Requires the .NET 8 SDK and Windows Desktop targeting pack.
 
 ```powershell
-dotnet publish .\DashDeck.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true
+dotnet publish .\DashDeck.csproj -c Release
 ```
 
-The published executable is in `bin\Release\net8.0-windows\win-x64\publish\DashDeck.exe`.
+The single executable is in `bin\Release\net8.0-windows\win-x64\publish\DashDeck.exe`.
