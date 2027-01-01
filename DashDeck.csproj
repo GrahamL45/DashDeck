@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DashDeck</AssemblyName>
+    <RootNamespace>DashDeck</RootNamespace>
+    <ApplicationIcon>Assets\DashDeck.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Include="Assets\DashDeck.svg" CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest"/>
+    <Resource Include="Assets\DashDeck.png"/>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33"/>
+    <PackageReference Include="NAudio" Version="2.2.1"/>
+  </ItemGroup>
+</Project>
