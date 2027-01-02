@@ -11,6 +11,14 @@
         <SolidColorBrush x:Key="AccentBrush" Color="#9AFFC8"/>
         <SolidColorBrush x:Key="AccentDarkBrush" Color="#153B31"/>
         <SolidColorBrush x:Key="DangerBrush" Color="#FF8191"/>
+        <LinearGradientBrush x:Key="DashboardHeroBrush" StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#12241F" Offset="0"/>
+            <GradientStop Color="#152333" Offset="1"/>
+        </LinearGradientBrush>
+        <LinearGradientBrush x:Key="DashboardCardBrush" StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#172230" Offset="0"/>
+            <GradientStop Color="#111A25" Offset="1"/>
+        </LinearGradientBrush>
 
         <Style x:Key="NavButton" TargetType="Button">
             <Setter Property="Foreground" Value="#B4C1CD"/>

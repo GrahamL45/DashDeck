@@ -12,8 +12,15 @@ DashDeck is a Windows control center for Geometry Dash and Geode. It brings game
 - Back up and restore DashDeck settings, mod profiles, and active/disabled texture packs.
 - Use the SayoDevice web configurator inside DashDeck.
 - Capture and browse screenshots.
+- Review recordings in a dedicated library: search and sort MP4s, play or reveal them, export multiple files, and send selected captures to the Recycle Bin.
+- Monitor Geometry Dash process CPU, GPU, memory, session duration, and recent utilization history. Display refresh and frame time are Windows compositor metrics, not the game's internal FPS.
+- Keep a local game-session journal with playtime summaries, duration sorting, search, CSV export, and history clearing.
+- Track Geometry Dash practice levels with IDs, difficulty, notes, best progress, attempts, completion state, search, filters, sorting, and CSV export.
+- Review local playtime trends with 7-day, 30-day, and all-time summaries, previous-period comparison, a 14-day chart, practice progress, and CSV export.
+- Use a customizable focus/break timer with presets, pause/resume, automatic cycles, break skipping, and locally saved duration and completed-round settings.
 - Show an overlay with game controls, a stopwatch, session and memory details, CPU/GPU usage, display refresh rate, and volume controls. Choose its corner, size, opacity, and visible metrics.
 - Record the Geometry Dash window or primary display, optionally including system audio and a microphone. Pause and resume without including the paused interval. Recording hotkeys are `Ctrl+Shift+R` (start/stop) and `Ctrl+Shift+P` (pause/resume).
+- Navigate with `Ctrl+1`–`Ctrl+8`, `Ctrl+9` for Performance, `Ctrl+0` for Recordings, `Ctrl+Shift+J` for Game Sessions, `Ctrl+Shift+L` for Practice Tracker, and `Ctrl+,` for Settings.
 
 The overlay's FPS value is the Windows display/compositor rate, not a direct measurement of Geometry Dash's internal frame rate. Texture packs require Geode's Texture Loader mod. DashDeck manages local files and does not modify game files directly for texture packs.
 

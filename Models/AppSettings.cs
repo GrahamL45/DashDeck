@@ -30,6 +30,9 @@ internal sealed class AppSettings
     public string AccentColor { get; set; } = "Mint";
     public bool LaunchAtStartup { get; set; }
     public bool HasCompletedSetup { get; set; }
+    public int FocusDurationMinutes { get; set; } = 25;
+    public int BreakDurationMinutes { get; set; } = 5;
+    public int FocusCyclesCompleted { get; set; }
 }
 
 internal static class SettingsStore
@@ -91,6 +94,23 @@ internal static class SettingsStore
         if (settings.RecordingFrameRate is not (30 or 60))
         {
             settings.RecordingFrameRate = 60;
+            changed = true;
+        }
+        var focusDuration = Math.Clamp(settings.FocusDurationMinutes, 5, 180);
+        if (focusDuration != settings.FocusDurationMinutes)
+        {
+            settings.FocusDurationMinutes = focusDuration;
+            changed = true;
+        }
+        var breakDuration = Math.Clamp(settings.BreakDurationMinutes, 1, 60);
+        if (breakDuration != settings.BreakDurationMinutes)
+        {
+            settings.BreakDurationMinutes = breakDuration;
+            changed = true;
+        }
+        if (settings.FocusCyclesCompleted < 0)
+        {
+            settings.FocusCyclesCompleted = 0;
             changed = true;
         }
         settings.TexturePackInstallRecords ??= [];

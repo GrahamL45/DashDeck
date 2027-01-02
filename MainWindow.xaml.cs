@@ -39,11 +39,14 @@ public partial class MainWindow : Window
     private readonly GeodeModService _geodeModService = new(Http);
     private readonly GameProcessController _gameProcessController = new();
     private readonly GamePerformanceMonitor _gamePerformanceMonitor = new();
+    private readonly GameSessionStore _gameSessionStore = new();
+    private readonly PracticeLevelStore _practiceLevelStore = new();
     private readonly AudioVolumeController _audioVolumeController = new();
     private readonly GameOverlayWindow _gameOverlay;
     private readonly FullBackupService _fullBackupService = new();
     private readonly DispatcherTimer _gameStatusTimer;
     private readonly DispatcherTimer _notificationTimer;
+    private readonly DispatcherTimer _focusTimer;
     private GlobalOverlayHotkeyHook? _globalOverlayHotkey;
     private GlobalOverlayHotkeyHook? _recordingHotkey;
     private GlobalOverlayHotkeyHook? _recordingPauseHotkey;
@@ -51,7 +54,21 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _texturePackCancellation;
     private List<GeodeMod> _catalogMods = [];
     private List<ModUpdate> _availableModUpdates = [];
+    private List<ManagedItem> _modItems = [];
+    private List<ManagedItem> _packItems = [];
     private ScreenshotItem[] _screenshotItems = [];
+    private RecordingItem[] _recordingItems = [];
+    private List<GameSessionEntry> _gameSessions = [];
+    private List<PracticeLevel> _practiceLevels = [];
+    private readonly Queue<(double Cpu, double Gpu)> _performanceHistory = new();
+    private double? _peakCpuPercent;
+    private double? _peakGpuPercent;
+    private long? _peakMemoryBytes;
+    private DateTime? _activeGameSessionStartedAt;
+    private DateTime? _focusTimerEndsAt;
+    private TimeSpan _focusTimerRemaining;
+    private string? _gameSessionStoreError;
+    private string? _practiceLevelStoreError;
     private string _modCatalogQuery = "";
     private int _modCatalogPage;
     private int _modCatalogTotalCount;
@@ -91,10 +108,18 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _recordingStopping;
     private DateTime? _recordingStartedAt;
+    private bool _gameSessionStoreAvailable = true;
+    private bool _practiceLevelStoreAvailable = true;
+    private bool _updatingPracticeEditor;
+    private bool _updatingPracticeView;
+    private bool _focusTimerRunning;
+    private bool _focusTimerOnBreak;
 
     public MainWindow()
     {
         InitializeComponent();
+        var currentVersion = typeof(MainWindow).Assembly.GetName().Version ?? new Version(1, 1, 0);
+        AppUpdateStatusText.Text = $"Installed version: {FormatVersion(currentVersion)}";
         Http.DefaultRequestHeaders.UserAgent.ParseAdd("DashDeck/1.0");
         _notificationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
         _notificationTimer.Tick += (_, _) =>
@@ -123,6 +148,8 @@ public partial class MainWindow : Window
         _gameStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _gameStatusTimer.Tick += (_, _) => UpdateGameStatus();
         _gameStatusTimer.Start();
+        _focusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _focusTimer.Tick += FocusTimer_Tick;
 
         AppSettings loaded;
         string? settingsError = null;
@@ -137,6 +164,32 @@ public partial class MainWindow : Window
         }
 
         _settings = loaded;
+        FocusMinutesBox.Text = _settings.FocusDurationMinutes.ToString();
+        BreakMinutesBox.Text = _settings.BreakDurationMinutes.ToString();
+        FocusCompletedCountText.Text = _settings.FocusCyclesCompleted.ToString("N0");
+        _focusTimerRemaining = TimeSpan.FromMinutes(_settings.FocusDurationMinutes);
+        UpdateFocusTimerDisplay();
+        try
+        {
+            _gameSessions = _gameSessionStore.Load();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _gameSessionStoreAvailable = false;
+            _gameSessionStoreError = error.Message;
+            SessionTrackingStatusText.Text = $"Session history could not be loaded: {error.Message}";
+        }
+        try
+        {
+            _practiceLevels = _practiceLevelStore.Load();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _practiceLevelStoreAvailable = false;
+            _practiceLevelStoreError = error.Message;
+            PracticeEmptyText.Text = $"Practice tracker data could not be loaded: {error.Message}";
+            PracticeEmptyState.Visibility = Visibility.Visible;
+        }
         ApplyTheme(_settings.Theme, _settings.AccentColor);
         if (string.IsNullOrWhiteSpace(_settings.GeodeInstallerDirectory))
             _settings.GeodeInstallerDirectory = SettingsStore.GetDefaultGeodeInstallerDirectory();
@@ -225,6 +278,8 @@ public partial class MainWindow : Window
         SettingsModsPathBox.Text = _settings.ModsDirectory;
         SettingsPacksPathBox.Text = _settings.TexturePacksDirectory;
         RefreshAll(updateStatus: settingsError is null);
+        UpdateSessionHistoryView();
+        UpdatePracticeTrackerView();
         if (!_settings.HasCompletedSetup)
             ShowPage(SetupPage, DashboardNav);
         else if (settingsError is not null)
@@ -254,6 +309,39 @@ public partial class MainWindow : Window
         RefreshScreenshotGallery();
     }
     private void SettingsNav_Click(object sender, RoutedEventArgs e) => ShowPage(SettingsPage, SettingsNav);
+    private void RecordingsNav_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPage(RecordingsPage, RecordingsNav);
+        RefreshRecordingLibrary();
+    }
+
+    private void PerformanceNav_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPage(PerformancePage, PerformanceNav);
+        UpdateGameStatus();
+    }
+
+    private void InsightsNav_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPage(InsightsPage, InsightsNav);
+        UpdateInsightsPage();
+    }
+
+    private void FocusTimerNav_Click(object sender, RoutedEventArgs e) =>
+        ShowPage(FocusTimerPage, FocusTimerNav);
+
+    private void SessionsNav_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPage(SessionsPage, SessionsNav);
+        UpdateSessionHistoryView();
+    }
+
+    private void PracticeNav_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPage(PracticePage, PracticeNav);
+        UpdatePracticeTrackerView();
+    }
+
     private async Task InitializeSayoDeviceAsync()
     {
         if (_sayoDeviceInitialized || _sayoDeviceInitializing)
@@ -433,6 +521,24 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (e.KeyboardDevice.Modifiers
+            == (System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Shift))
+        {
+            if (e.Key == System.Windows.Input.Key.J)
+            {
+                e.Handled = true;
+                ShowPage(SessionsPage, SessionsNav);
+                UpdateSessionHistoryView();
+            }
+            else if (e.Key == System.Windows.Input.Key.L)
+            {
+                e.Handled = true;
+                ShowPage(PracticePage, PracticeNav);
+                UpdatePracticeTrackerView();
+            }
+            return;
+        }
+
         if (e.KeyboardDevice.Modifiers != System.Windows.Input.ModifierKeys.Control)
             return;
 
@@ -454,6 +560,10 @@ public partial class MainWindow : Window
                 (SayoDevicePage, SayoDeviceNav),
             System.Windows.Input.Key.D8 or System.Windows.Input.Key.NumPad8 =>
                 (ScreenshotsPage, ScreenshotsNav),
+            System.Windows.Input.Key.D9 or System.Windows.Input.Key.NumPad9 =>
+                (PerformancePage, PerformanceNav),
+            System.Windows.Input.Key.D0 or System.Windows.Input.Key.NumPad0 =>
+                (RecordingsPage, RecordingsNav),
             System.Windows.Input.Key.OemComma => (SettingsPage, SettingsNav),
             _ => ((Grid Page, Button Button)?)null
         };
@@ -508,6 +618,19 @@ public partial class MainWindow : Window
         resources["LineBrush"] = new SolidColorBrush(palette.Line);
         resources["MutedBrush"] = new SolidColorBrush(palette.Muted);
         resources["AccentBrush"] = new SolidColorBrush(accentColor);
+        resources["DashboardHeroBrush"] = new LinearGradientBrush(
+            Color.FromRgb(
+                (byte)Math.Min(255, palette.Panel.R + accentColor.R * 0.035),
+                (byte)Math.Min(255, palette.Panel.G + accentColor.G * 0.08),
+                (byte)Math.Min(255, palette.Panel.B + accentColor.B * 0.045)),
+            palette.PanelRaised,
+            new Point(0, 0),
+            new Point(1, 1));
+        resources["DashboardCardBrush"] = new LinearGradientBrush(
+            palette.PanelRaised,
+            palette.Panel,
+            new Point(0, 0),
+            new Point(1, 1));
         resources["AccentDarkBrush"] = new SolidColorBrush(Color.FromRgb(
             (byte)(accentColor.R * 0.16),
             (byte)(accentColor.G * 0.16),
@@ -986,6 +1109,12 @@ public partial class MainWindow : Window
         ToolkitPage.Visibility = Visibility.Collapsed;
         SayoDevicePage.Visibility = Visibility.Collapsed;
         ScreenshotsPage.Visibility = Visibility.Collapsed;
+        RecordingsPage.Visibility = Visibility.Collapsed;
+        PerformancePage.Visibility = Visibility.Collapsed;
+        InsightsPage.Visibility = Visibility.Collapsed;
+        FocusTimerPage.Visibility = Visibility.Collapsed;
+        SessionsPage.Visibility = Visibility.Collapsed;
+        PracticePage.Visibility = Visibility.Collapsed;
         SettingsPage.Visibility = Visibility.Collapsed;
         DashboardNav.Background = Brushes.Transparent;
         ModsNav.Background = Brushes.Transparent;
@@ -996,11 +1125,41 @@ public partial class MainWindow : Window
         SayoDeviceNav.Background = Brushes.Transparent;
         ScreenshotsNav.Background = Brushes.Transparent;
         SettingsNav.Background = Brushes.Transparent;
+        RecordingsNav.Background = Brushes.Transparent;
+        PerformanceNav.Background = Brushes.Transparent;
+        InsightsNav.Background = Brushes.Transparent;
+        FocusTimerNav.Background = Brushes.Transparent;
+        SessionsNav.Background = Brushes.Transparent;
+        PracticeNav.Background = Brushes.Transparent;
         page.Visibility = Visibility.Visible;
         activeButton.Background = new SolidColorBrush(Color.FromRgb(27, 43, 52));
     }
 
     private void Refresh_Click(object sender, RoutedEventArgs e) => RefreshAll();
+
+    private void ModLibrarySearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateModLibraryView();
+    }
+
+    private void ModLibrarySortBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateModLibraryView();
+    }
+
+    private void PackLibrarySearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdatePackLibraryView();
+    }
+
+    private void PackLibraryFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdatePackLibraryView();
+    }
 
     private async void ModSearchButton_Click(object sender, RoutedEventArgs e) =>
         await SearchModCatalogAsync();
@@ -1126,16 +1285,16 @@ public partial class MainWindow : Window
         var hasReadError = false;
         try
         {
-            var mods = GetModItems();
-            ModsList.ItemsSource = mods;
-            ModCountText.Text = mods.Count.ToString();
-            ModsEmptyText.Text = "No mods found. Install a .geode package to get started.";
-            ModsEmptyText.Visibility = mods.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _modItems = GetModItems();
+            ModCountText.Text = _modItems.Count.ToString();
+            UpdateModLibraryView();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            _modItems = [];
             ModsList.ItemsSource = Array.Empty<ManagedItem>();
             ModCountText.Text = "—";
+            ModLibraryCountText.Text = "—";
             ModsEmptyText.Text = $"Could not read this folder: {error.Message}";
             ModsEmptyText.Visibility = Visibility.Visible;
             SetStatus($"Could not read mods folder: {error.Message}", true);
@@ -1144,16 +1303,16 @@ public partial class MainWindow : Window
 
         try
         {
-            var packs = GetPackItems();
-            PacksList.ItemsSource = packs;
-            PackCountText.Text = packs.Count.ToString();
-            PacksEmptyText.Text = "No packs found. Add a texture pack folder or ZIP.";
-            PacksEmptyText.Visibility = packs.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            _packItems = GetPackItems();
+            PackCountText.Text = _packItems.Count.ToString();
+            UpdatePackLibraryView();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            _packItems = [];
             PacksList.ItemsSource = Array.Empty<ManagedItem>();
             PackCountText.Text = "—";
+            PackLibraryCountText.Text = "—";
             PacksEmptyText.Text = $"Could not read this folder: {error.Message}";
             PacksEmptyText.Visibility = Visibility.Visible;
             SetStatus($"Could not read texture packs folder: {error.Message}", true);
@@ -1165,8 +1324,1260 @@ public partial class MainWindow : Window
             SetStatus("Ready");
     }
 
+    private void UpdateModLibraryView()
+    {
+        var query = ModLibrarySearchBox.Text.Trim();
+        IEnumerable<ManagedItem> filtered = _modItems.Where(item =>
+            item.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileNameWithoutExtension(item.Name).Contains(query, StringComparison.OrdinalIgnoreCase));
+        filtered = ModLibrarySortBox.SelectedIndex == 1
+            ? filtered.OrderByDescending(item => item.Name, StringComparer.OrdinalIgnoreCase)
+            : filtered.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+        var result = filtered.ToArray();
+        ModsList.ItemsSource = result;
+        ModLibraryCountText.Text = $"{result.Length} / {_modItems.Count}";
+        ModsEmptyText.Text = _modItems.Count == 0
+            ? "No mods found. Install a .geode package to get started."
+            : "No installed mods match this filter.";
+        ModsEmptyText.Visibility = result.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdatePackLibraryView()
+    {
+        var query = PackLibrarySearchBox.Text.Trim();
+        IEnumerable<ManagedItem> filtered = _packItems.Where(item =>
+            item.Name.Contains(query, StringComparison.OrdinalIgnoreCase));
+        filtered = PackLibraryStateBox.SelectedIndex switch
+        {
+            1 => filtered.Where(item => item.IsEnabled),
+            2 => filtered.Where(item => !item.IsEnabled),
+            _ => filtered
+        };
+        filtered = PackLibrarySortBox.SelectedIndex == 1
+            ? filtered.OrderByDescending(item => item.Name, StringComparer.OrdinalIgnoreCase)
+            : filtered.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+        var result = filtered.ToArray();
+        PacksList.ItemsSource = result;
+        PackLibraryCountText.Text = $"{result.Length} / {_packItems.Count}";
+        PacksEmptyText.Text = _packItems.Count == 0
+            ? "No packs found. Add a texture pack folder or ZIP."
+            : "No texture packs match these filters.";
+        PacksEmptyText.Visibility = result.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void SelectFilteredMods_Click(object sender, RoutedEventArgs e)
+    {
+        ModsList.SelectAll();
+        SetStatus($"Selected {ModsList.SelectedItems.Count} mod(s) in the current view.");
+    }
+
+    private void ClearModFilter_Click(object sender, RoutedEventArgs e) =>
+        ModLibrarySearchBox.Clear();
+
+    private void ShowSelectedMods_Click(object sender, RoutedEventArgs e) =>
+        ShowSelectedInExplorer(ModsList.SelectedItems.Cast<ManagedItem>().Select(item => item.FullPath));
+
+    private void CopySelectedModPaths_Click(object sender, RoutedEventArgs e) =>
+        CopyPathsToClipboard(ModsList.SelectedItems.Cast<ManagedItem>().Select(item => item.FullPath));
+
+    private void SelectFilteredPacks_Click(object sender, RoutedEventArgs e)
+    {
+        PacksList.SelectAll();
+        SetStatus($"Selected {PacksList.SelectedItems.Count} texture pack(s) in the current view.");
+    }
+
+    private void ClearPackFilters_Click(object sender, RoutedEventArgs e)
+    {
+        PackLibrarySearchBox.Clear();
+        PackLibraryStateBox.SelectedIndex = 0;
+        PackLibrarySortBox.SelectedIndex = 0;
+    }
+
+    private void ShowSelectedPacks_Click(object sender, RoutedEventArgs e) =>
+        ShowSelectedInExplorer(PacksList.SelectedItems.Cast<ManagedItem>().Select(item => item.FullPath));
+
+    private void CopySelectedPackPaths_Click(object sender, RoutedEventArgs e) =>
+        CopyPathsToClipboard(PacksList.SelectedItems.Cast<ManagedItem>().Select(item => item.FullPath));
+
+    private void ResetPerformancePeaks_Click(object sender, RoutedEventArgs e)
+    {
+        _peakCpuPercent = null;
+        _peakGpuPercent = null;
+        _peakMemoryBytes = null;
+        PerformanceCpuPeakText.Text = "Peak —";
+        PerformanceGpuPeakText.Text = "Peak —";
+        PerformanceMemoryPeakText.Text = "Peak —";
+        SetStatus("Performance peaks reset.");
+    }
+
+    private void PerformanceHistoryCanvas_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        RenderPerformanceHistory();
+
+    private void UpdatePerformanceMetrics(GameMetrics metrics)
+    {
+        PerformanceGameStatusText.Text = "Geometry Dash running";
+        PerformanceSessionText.Text = metrics.StartedAt is DateTime startedAt
+            ? $"Session {FormatDuration(DateTime.Now - startedAt)}"
+            : "Session time unavailable";
+        PerformanceCpuText.Text = FormatPercent(metrics.CpuPercent);
+        PerformanceGpuText.Text = FormatPercent(metrics.GpuPercent);
+        PerformanceMemoryText.Text = metrics.MemoryBytes is long memory
+            ? FormatByteSize(memory)
+            : "—";
+        PerformanceDisplayText.Text = metrics.FramesPerSecond is double refreshRate
+            ? $"{refreshRate:0.#} Hz"
+            : "—";
+        PerformanceFrameTimeText.Text = metrics.FrameTimeMilliseconds is double frameTime
+            ? $"{frameTime:0.##} ms / frame"
+            : "—";
+
+        if (metrics.CpuPercent is double cpu)
+            _peakCpuPercent = Math.Max(_peakCpuPercent ?? 0, cpu);
+        if (metrics.GpuPercent is double gpu)
+            _peakGpuPercent = Math.Max(_peakGpuPercent ?? 0, gpu);
+        if (metrics.MemoryBytes is long memoryBytes)
+            _peakMemoryBytes = Math.Max(_peakMemoryBytes ?? 0, memoryBytes);
+        PerformanceCpuPeakText.Text = _peakCpuPercent is double peakCpu
+            ? $"Peak {peakCpu:0}%"
+            : "Peak —";
+        PerformanceGpuPeakText.Text = _peakGpuPercent is double peakGpu
+            ? $"Peak {peakGpu:0}%"
+            : "Peak —";
+        PerformanceMemoryPeakText.Text = _peakMemoryBytes is long peakMemory
+            ? $"Peak {FormatByteSize(peakMemory)}"
+            : "Peak —";
+
+        if (metrics.CpuPercent is double cpuSample && metrics.GpuPercent is double gpuSample)
+        {
+            _performanceHistory.Enqueue((cpuSample, gpuSample));
+            while (_performanceHistory.Count > 60)
+                _performanceHistory.Dequeue();
+        }
+        RenderPerformanceHistory();
+        PerformanceMetricStatusText.Text = metrics.Error
+            ?? "Live process measurements update every two seconds.";
+    }
+
+    private void SetPerformanceNotRunning()
+    {
+        PerformanceGameStatusText.Text = "Not running";
+        PerformanceSessionText.Text = "No active session";
+        PerformanceCpuText.Text = "—";
+        PerformanceGpuText.Text = "—";
+        PerformanceMemoryText.Text = "—";
+        PerformanceDisplayText.Text = "—";
+        PerformanceFrameTimeText.Text = "—";
+        PerformanceMetricStatusText.Text = "Open Geometry Dash to start collecting performance samples.";
+    }
+
+    private void CompleteActiveGameSession(DateTime endedAt)
+    {
+        if (_activeGameSessionStartedAt is not DateTime startedAt)
+            return;
+
+        _activeGameSessionStartedAt = null;
+        if (endedAt < startedAt)
+            endedAt = startedAt;
+        _gameSessions.Insert(0, new GameSessionEntry(Guid.NewGuid(), startedAt, endedAt));
+        if (_gameSessionStoreAvailable)
+        {
+            try
+            {
+                _gameSessionStore.Save(_gameSessions);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            {
+                _gameSessionStoreError = error.Message;
+                SessionTrackingStatusText.Text = $"Could not save session history: {error.Message}";
+                SetStatus($"Could not save game session history: {error.Message}", true);
+            }
+        }
+        if (SessionsPage.Visibility == Visibility.Visible)
+            UpdateSessionHistoryView();
+        if (InsightsPage.Visibility == Visibility.Visible)
+            UpdateInsightsPage();
+    }
+
+    private void RefreshSessions_Click(object sender, RoutedEventArgs e) =>
+        UpdateSessionHistoryView();
+
+    private void SessionSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateSessionHistoryView();
+    }
+
+    private void SessionSortBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateSessionHistoryView();
+    }
+
+    private void UpdateSessionHistoryView()
+    {
+        var query = SessionSearchBox.Text.Trim();
+        IEnumerable<GameSessionEntry> filtered = _gameSessions.Where(session =>
+            session.StartedAt.ToString("g", System.Globalization.CultureInfo.CurrentCulture)
+                .Contains(query, StringComparison.OrdinalIgnoreCase)
+            || session.StartedAt.ToString("D", System.Globalization.CultureInfo.CurrentCulture)
+                .Contains(query, StringComparison.OrdinalIgnoreCase));
+        filtered = SessionSortBox.SelectedIndex switch
+        {
+            1 => filtered.OrderBy(session => session.StartedAt),
+            2 => filtered.OrderByDescending(session => session.Duration),
+            _ => filtered.OrderByDescending(session => session.StartedAt)
+        };
+        var visible = filtered.ToArray();
+        SessionHistoryList.ItemsSource = visible;
+        var totalSeconds = _gameSessions.Sum(session => session.Duration.TotalSeconds);
+        var averageSeconds = _gameSessions.Count == 0 ? 0 : totalSeconds / _gameSessions.Count;
+        var longest = _gameSessions.Count == 0
+            ? TimeSpan.Zero
+            : _gameSessions.Max(session => session.Duration);
+        SessionCountText.Text = _gameSessions.Count.ToString("N0");
+        SessionTotalTimeText.Text = FormatDuration(TimeSpan.FromSeconds(totalSeconds));
+        SessionAverageText.Text = FormatDuration(TimeSpan.FromSeconds(averageSeconds));
+        SessionLongestText.Text = FormatDuration(longest);
+        SessionEmptyText.Text = _gameSessions.Count == 0
+            ? "No completed sessions yet. Keep DashDeck open while you play."
+            : "No sessions match that search.";
+        SessionEmptyState.Visibility = visible.Length == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        SessionTrackingStatusText.Text = _gameSessionStoreError is not null
+            ? $"Session history storage error: {_gameSessionStoreError}"
+            : _activeGameSessionStartedAt is DateTime startedAt
+                ? $"Tracking active session since {startedAt:g}. The session is saved when Geometry Dash closes."
+                : "Session tracking runs locally while DashDeck is open.";
+    }
+
+    private void ClearSessions_Click(object sender, RoutedEventArgs e)
+    {
+        if (_gameSessions.Count == 0)
+        {
+            SetStatus("There is no completed session history to clear.");
+            return;
+        }
+        if (!_gameSessionStoreAvailable)
+        {
+            SetStatus("Session history could not be loaded, so it cannot be safely cleared.", true);
+            return;
+        }
+        if (MessageBox.Show(this,
+                "Clear all completed session history? An active session will still be saved when it ends.",
+                "Clear session history", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+
+        var previousSessions = _gameSessions;
+        _gameSessions = [];
+        try
+        {
+            _gameSessionStore.Save(_gameSessions);
+            _gameSessionStoreError = null;
+            UpdateSessionHistoryView();
+            if (InsightsPage.Visibility == Visibility.Visible)
+                UpdateInsightsPage();
+            SetStatus("Session history cleared.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _gameSessions = previousSessions;
+            _gameSessionStoreError = error.Message;
+            UpdateSessionHistoryView();
+            if (InsightsPage.Visibility == Visibility.Visible)
+                UpdateInsightsPage();
+            ShowError("Could not clear session history", error);
+        }
+    }
+
+    private void ExportSessions_Click(object sender, RoutedEventArgs e)
+    {
+        if (_gameSessions.Count == 0)
+        {
+            SetStatus("There is no session history to export.", true);
+            return;
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export game session history",
+            Filter = "CSV file (*.csv)|*.csv",
+            FileName = $"DashDeck-Sessions-{DateTime.Now:yyyyMMdd}.csv",
+            AddExtension = true
+        };
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            var rows = new List<string>
+            {
+                "Started,Ended,DurationSeconds"
+            };
+            rows.AddRange(_gameSessions.OrderBy(session => session.StartedAt).Select(session =>
+                $"{EscapeCsvField(session.StartedAt.ToString("O"))},"
+                + $"{EscapeCsvField(session.EndedAt.ToString("O"))},"
+                + session.Duration.TotalSeconds.ToString("0.##",
+                    System.Globalization.CultureInfo.InvariantCulture)));
+            File.WriteAllText(dialog.FileName, string.Join(Environment.NewLine, rows),
+                new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            SetStatus($"Exported {_gameSessions.Count} game session(s).");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowError("Could not export session history", error);
+        }
+    }
+
+    private void InsightsPeriodBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateInsightsPage();
+    }
+
+    private void InsightsChartCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (IsLoaded && InsightsPage.Visibility == Visibility.Visible)
+            DrawInsightsChart();
+    }
+
+    private void UpdateInsightsPage()
+    {
+        var today = DateTime.Today;
+        var periodIndex = InsightsPeriodBox.SelectedIndex;
+        var periodDays = periodIndex switch
+        {
+            0 => 7,
+            1 => 30,
+            _ => 0
+        };
+        var start = periodDays == 0
+            ? _gameSessions.Count == 0 ? today : _gameSessions.Min(session => session.StartedAt.Date)
+            : today.AddDays(1 - periodDays);
+        var end = today.AddDays(1);
+        var periodSessions = _gameSessions
+            .Where(session => session.StartedAt >= start && session.StartedAt < end)
+            .ToArray();
+        var total = TimeSpan.FromTicks(periodSessions.Sum(session => session.Duration.Ticks));
+        var average = periodSessions.Length == 0
+            ? TimeSpan.Zero
+            : TimeSpan.FromTicks(total.Ticks / periodSessions.Length);
+        var activeDays = periodSessions.Select(session => session.StartedAt.Date).Distinct().Count();
+
+        InsightPlaytimeText.Text = FormatDuration(total);
+        InsightSessionCountText.Text = periodSessions.Length.ToString("N0");
+        InsightAverageText.Text = FormatDuration(average);
+        InsightActiveDaysText.Text = activeDays.ToString("N0");
+        InsightBestDayText.Text = periodSessions.Length == 0
+            ? "—"
+            : periodSessions.GroupBy(session => session.StartedAt.DayOfWeek)
+                .OrderByDescending(group => group.Sum(session => session.Duration.Ticks))
+                .Select(group => group.Key.ToString())
+                .First();
+        InsightPracticeAverageText.Text = _practiceLevels.Count == 0
+            ? "—"
+            : $"{_practiceLevels.Average(level => level.BestPercent):0.#}%";
+        InsightCompletedLevelsText.Text = _practiceLevels.Count(level => level.IsCompleted).ToString("N0");
+
+        if (periodDays == 0)
+        {
+            InsightChangeText.Text = "All time";
+        }
+        else
+        {
+            var previousStart = start.AddDays(-periodDays);
+            var previousTotal = _gameSessions
+                .Where(session => session.StartedAt >= previousStart && session.StartedAt < start)
+                .Sum(session => session.Duration.Ticks);
+            InsightChangeText.Text = previousTotal == 0
+                ? total.Ticks == 0 ? "—" : "New this period"
+                : $"{(double)(total.Ticks - previousTotal) / previousTotal:+0%;-0%;0%}";
+        }
+
+        InsightsStatusText.Text = _gameSessionStoreError is not null
+            ? $"Session history storage error: {_gameSessionStoreError}"
+            : _gameSessionStoreAvailable
+                ? $"Showing {periodSessions.Length:N0} completed session(s). Tracking works while DashDeck is open; data stays on this PC."
+                : "Session history could not be loaded, so these playtime insights may be incomplete.";
+        DrawInsightsChart();
+    }
+
+    private void DrawInsightsChart()
+    {
+        var width = InsightsChartCanvas.ActualWidth;
+        var height = InsightsChartCanvas.ActualHeight;
+        if (width <= 0 || height <= 0)
+            return;
+
+        InsightsChartCanvas.Children.Clear();
+        var days = Enumerable.Range(0, 14)
+            .Select(offset => DateTime.Today.AddDays(offset - 13))
+            .ToArray();
+        var values = days.Select(day => _gameSessions
+                .Where(session => session.StartedAt.Date == day)
+                .Sum(session => session.Duration.TotalHours))
+            .ToArray();
+        var maxHours = Math.Max(1, values.Max());
+        const double left = 8;
+        const double right = 8;
+        const double top = 14;
+        const double bottomMargin = 25;
+        var plotHeight = Math.Max(1, height - top - bottomMargin);
+        var plotWidth = Math.Max(1, width - left - right);
+        for (var index = 0; index <= 4; index++)
+        {
+            var y = top + plotHeight * index / 4;
+            InsightsChartCanvas.Children.Add(new System.Windows.Shapes.Line
+            {
+                X1 = left,
+                X2 = width - right,
+                Y1 = y,
+                Y2 = y,
+                Stroke = new SolidColorBrush(Color.FromRgb(45, 59, 71)),
+                StrokeThickness = 1
+            });
+        }
+
+        var slotWidth = plotWidth / days.Length;
+        var barWidth = Math.Max(4, slotWidth * 0.56);
+        var accent = (Brush)FindResource("AccentBrush");
+        for (var index = 0; index < days.Length; index++)
+        {
+            var barHeight = plotHeight * values[index] / maxHours;
+            if (barHeight > 0)
+            {
+                var bar = new System.Windows.Shapes.Rectangle
+                {
+                    Width = barWidth,
+                    Height = Math.Max(2, barHeight),
+                    RadiusX = 3,
+                    RadiusY = 3,
+                    Fill = accent,
+                    ToolTip = $"{days[index]:dddd, MMM d}: {FormatDuration(TimeSpan.FromHours(values[index]))}"
+                };
+                Canvas.SetLeft(bar, left + slotWidth * index + (slotWidth - barWidth) / 2);
+                Canvas.SetTop(bar, top + plotHeight - bar.Height);
+                InsightsChartCanvas.Children.Add(bar);
+            }
+
+            var label = new TextBlock
+            {
+                Text = days[index].ToString("M/d"),
+                Width = slotWidth,
+                TextAlignment = TextAlignment.Center,
+                FontSize = 9,
+                Foreground = (Brush)FindResource("MutedBrush")
+            };
+            Canvas.SetLeft(label, left + slotWidth * index);
+            Canvas.SetTop(label, top + plotHeight + 5);
+            InsightsChartCanvas.Children.Add(label);
+        }
+    }
+
+    private void ExportInsights_Click(object sender, RoutedEventArgs e)
+    {
+        var startDate = InsightsPeriodBox.SelectedIndex switch
+        {
+            0 => DateTime.Today.AddDays(-6),
+            1 => DateTime.Today.AddDays(-29),
+            _ => DateTime.MinValue
+        };
+        var selectedSessions = _gameSessions
+            .Where(session => session.StartedAt >= startDate
+                && session.StartedAt < DateTime.Today.AddDays(1))
+            .OrderBy(session => session.StartedAt)
+            .ToArray();
+        if (selectedSessions.Length == 0)
+        {
+            SetStatus("There are no completed sessions in this period to export.", true);
+            return;
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export playtime insights",
+            Filter = "CSV file (*.csv)|*.csv",
+            FileName = $"DashDeck-Insights-{DateTime.Now:yyyyMMdd}.csv",
+            AddExtension = true
+        };
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            var rows = new List<string> { "Started,Ended,DurationSeconds" };
+            rows.AddRange(selectedSessions.Select(session =>
+                $"{EscapeCsvField(session.StartedAt.ToString("O"))},"
+                + $"{EscapeCsvField(session.EndedAt.ToString("O"))},"
+                + session.Duration.TotalSeconds.ToString("0.##",
+                    System.Globalization.CultureInfo.InvariantCulture)));
+            File.WriteAllText(dialog.FileName, string.Join(Environment.NewLine, rows),
+                new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            SetStatus($"Exported {selectedSessions.Length} insight session(s).");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowError("Could not export playtime insights", error);
+        }
+    }
+
+    private void FocusPreset_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag }
+            || !int.TryParse(tag, out var minutes)
+            || _focusTimerRunning)
+            return;
+
+        _settings.FocusDurationMinutes = minutes;
+        FocusMinutesBox.Text = minutes.ToString();
+        _focusTimerOnBreak = false;
+        _focusTimerRemaining = TimeSpan.FromMinutes(minutes);
+        UpdateFocusTimerDisplay();
+        SaveFocusTimerSettings();
+    }
+
+    private void ApplyFocusDurations_Click(object sender, RoutedEventArgs e)
+    {
+        if (_focusTimerRunning)
+        {
+            SetStatus("Pause or reset the focus timer before changing its durations.", true);
+            return;
+        }
+        if (!int.TryParse(FocusMinutesBox.Text, out var focusMinutes)
+            || focusMinutes is < 5 or > 180
+            || !int.TryParse(BreakMinutesBox.Text, out var breakMinutes)
+            || breakMinutes is < 1 or > 60)
+        {
+            SetStatus("Focus must be 5–180 minutes and break must be 1–60 minutes.", true);
+            return;
+        }
+
+        _settings.FocusDurationMinutes = focusMinutes;
+        _settings.BreakDurationMinutes = breakMinutes;
+        _focusTimerOnBreak = false;
+        _focusTimerRemaining = TimeSpan.FromMinutes(focusMinutes);
+        UpdateFocusTimerDisplay();
+        SaveFocusTimerSettings();
+    }
+
+    private void FocusTimerToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_focusTimerRunning)
+        {
+            if (_focusTimerEndsAt is DateTime endsAt)
+                _focusTimerRemaining = endsAt - DateTime.Now;
+            _focusTimer.Stop();
+            _focusTimerEndsAt = null;
+            _focusTimerRunning = false;
+            FocusTimerStatusText.Text = "Paused. Resume when you’re ready.";
+        }
+        else
+        {
+            if (_focusTimerRemaining <= TimeSpan.Zero)
+                _focusTimerRemaining = TimeSpan.FromMinutes(_focusTimerOnBreak
+                    ? _settings.BreakDurationMinutes
+                    : _settings.FocusDurationMinutes);
+            _focusTimerEndsAt = DateTime.Now + _focusTimerRemaining;
+            _focusTimerRunning = true;
+            _focusTimer.Start();
+            FocusTimerStatusText.Text = "Timer running. It stays active while DashDeck is open.";
+        }
+        UpdateFocusTimerDisplay();
+    }
+
+    private void FocusTimerReset_Click(object sender, RoutedEventArgs e)
+    {
+        _focusTimer.Stop();
+        _focusTimerEndsAt = null;
+        _focusTimerRunning = false;
+        _focusTimerOnBreak = false;
+        _focusTimerRemaining = TimeSpan.FromMinutes(_settings.FocusDurationMinutes);
+        FocusTimerStatusText.Text = "Timer reset. Choose a duration and start when ready.";
+        UpdateFocusTimerDisplay();
+    }
+
+    private void FocusSkipBreak_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_focusTimerOnBreak)
+            return;
+
+        _focusTimerOnBreak = false;
+        _focusTimerRemaining = TimeSpan.FromMinutes(_settings.FocusDurationMinutes);
+        if (_focusTimerRunning)
+            _focusTimerEndsAt = DateTime.Now + _focusTimerRemaining;
+        FocusTimerStatusText.Text = "Break skipped. Starting the next focus round.";
+        UpdateFocusTimerDisplay();
+    }
+
+    private void FocusTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_focusTimerEndsAt is not DateTime endsAt)
+            return;
+        _focusTimerRemaining = endsAt - DateTime.Now;
+        if (_focusTimerRemaining > TimeSpan.Zero)
+        {
+            UpdateFocusTimerDisplay();
+            return;
+        }
+
+        if (_focusTimerOnBreak)
+        {
+            _focusTimerOnBreak = false;
+            _focusTimerRemaining = TimeSpan.FromMinutes(_settings.FocusDurationMinutes);
+            FocusTimerStatusText.Text = "Break finished. Starting the next focus round.";
+            SetStatus("Break finished. Your next focus round has started.");
+        }
+        else
+        {
+            _settings.FocusCyclesCompleted++;
+            FocusCompletedCountText.Text = _settings.FocusCyclesCompleted.ToString("N0");
+            SaveFocusTimerSettings();
+            _focusTimerOnBreak = true;
+            _focusTimerRemaining = TimeSpan.FromMinutes(_settings.BreakDurationMinutes);
+            FocusTimerStatusText.Text = "Focus round complete. Take a short break.";
+            SetStatus("Focus round complete. Break timer started.");
+        }
+        _focusTimerEndsAt = DateTime.Now + _focusTimerRemaining;
+        UpdateFocusTimerDisplay();
+    }
+
+    private void UpdateFocusTimerDisplay()
+    {
+        var remainingSeconds = Math.Max(0, (int)Math.Ceiling(_focusTimerRemaining.TotalSeconds));
+        FocusTimerDisplayText.Text = $"{remainingSeconds / 60:D2}:{remainingSeconds % 60:D2}";
+        var phaseDuration = TimeSpan.FromMinutes(_focusTimerOnBreak
+            ? _settings.BreakDurationMinutes
+            : _settings.FocusDurationMinutes);
+        FocusTimerProgressBar.Maximum = Math.Max(1, phaseDuration.TotalSeconds);
+        FocusTimerProgressBar.Value = Math.Clamp(
+            _focusTimerRemaining.TotalSeconds, 0, FocusTimerProgressBar.Maximum);
+        FocusModeText.Text = _focusTimerOnBreak ? "BREAK" : "FOCUS ROUND";
+        FocusModeText.Foreground = _focusTimerOnBreak
+            ? new SolidColorBrush(Color.FromRgb(131, 217, 255))
+            : (Brush)FindResource("AccentBrush");
+        FocusTimerToggleButton.Content = _focusTimerRunning ? "Pause" : "Resume";
+        if (!_focusTimerRunning && _focusTimerRemaining == TimeSpan.FromMinutes(_settings.FocusDurationMinutes))
+            FocusTimerToggleButton.Content = "Start focus";
+        FocusSkipBreakButton.IsEnabled = _focusTimerOnBreak;
+    }
+
+    private void SaveFocusTimerSettings()
+    {
+        try
+        {
+            SaveCurrentSettings();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            ShowError("Could not save focus timer settings", error);
+        }
+    }
+
+    private void PracticeSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdatePracticeTrackerView();
+    }
+
+    private void PracticeFilter_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdatePracticeTrackerView();
+    }
+
+    private void PracticeProgressSlider_ValueChanged(
+        object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (PracticeProgressValueText is not null)
+            PracticeProgressValueText.Text = $"{(int)Math.Round(e.NewValue)}%";
+    }
+
+    private void UpdatePracticeTrackerView()
+    {
+        var visible = GetVisiblePracticeLevels().ToArray();
+        var selectedId = (PracticeLevelsList.SelectedItem as PracticeLevel)?.Id;
+        _updatingPracticeView = true;
+        try
+        {
+            PracticeLevelsList.ItemsSource = visible;
+            PracticeLevelsList.SelectedItem = visible.FirstOrDefault(level => level.Id == selectedId);
+            PracticeSummaryText.Text =
+                $"{visible.Length}/{_practiceLevels.Count} · {visible.Count(level => level.IsCompleted)} done"
+                + $" · {visible.Sum(level => level.Attempts)} attempts";
+            PracticeEmptyText.Text = !_practiceLevelStoreAvailable
+                ? $"Practice data is unavailable: {_practiceLevelStoreError}"
+                : _practiceLevels.Count == 0
+                ? "Add a level to start a local practice list."
+                : "No levels match the current search or filters.";
+            PracticeEmptyState.Visibility = visible.Length == 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            PracticeTrackerStatusText.Text = _practiceLevelStoreError is null
+                ? "Your practice levels are stored locally on this PC."
+                : $"Storage issue: {_practiceLevelStoreError}";
+        }
+        finally
+        {
+            _updatingPracticeView = false;
+        }
+        if (selectedId is not null && visible.All(level => level.Id != selectedId))
+            ClearPracticeEditor();
+    }
+
+    private void PracticeLevelsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingPracticeView || _updatingPracticeEditor)
+            return;
+        if (PracticeLevelsList.SelectedItem is not PracticeLevel level)
+        {
+            ClearPracticeEditor();
+            return;
+        }
+
+        _updatingPracticeEditor = true;
+        try
+        {
+            PracticeLevelNameBox.Text = level.Name;
+            PracticeLevelIdBox.Text = level.LevelId;
+            PracticeNotesBox.Text = level.Notes;
+            PracticeDifficultyBox.SelectedItem = PracticeDifficultyBox.Items
+                .OfType<ComboBoxItem>()
+                .FirstOrDefault(item => item.Content?.ToString() == level.Difficulty);
+            PracticeProgressSlider.Value = level.BestPercent;
+        }
+        finally
+        {
+            _updatingPracticeEditor = false;
+        }
+    }
+
+    private void SavePracticeLevel_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_practiceLevelStoreAvailable)
+        {
+            SetStatus("Practice tracker storage is unavailable; reload or repair its local data before editing.", true);
+            return;
+        }
+
+        var name = PracticeLevelNameBox.Text.Trim();
+        var levelId = PracticeLevelIdBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            SetStatus("Enter a level name first.", true);
+            PracticeLevelNameBox.Focus();
+            return;
+        }
+        if (levelId.Length > 0 && !levelId.All(char.IsDigit))
+        {
+            SetStatus("A Geometry Dash level ID must contain digits only.", true);
+            PracticeLevelIdBox.Focus();
+            return;
+        }
+
+        var selected = PracticeLevelsList.SelectedItem as PracticeLevel;
+        var backup = selected is null ? null : PracticeLevelBackup(selected);
+        var isNew = selected is null;
+        selected ??= new PracticeLevel();
+        selected.Name = name;
+        selected.LevelId = levelId;
+        selected.Difficulty = (PracticeDifficultyBox.SelectedItem as ComboBoxItem)
+            ?.Content?.ToString() ?? "Unrated";
+        selected.Notes = PracticeNotesBox.Text.Trim();
+        selected.BestPercent = (int)Math.Round(PracticeProgressSlider.Value);
+        if (isNew || backup?.BestPercent != selected.BestPercent)
+            selected.LastPracticedAt = DateTime.Now;
+        if (isNew)
+            _practiceLevels.Add(selected);
+
+        if (SavePracticeLevels())
+        {
+            UpdatePracticeTrackerView();
+            ClearPracticeEditor();
+            SetStatus(isNew ? $"Added {name} to the practice tracker." : $"Updated {name}.");
+        }
+        else
+        {
+            if (isNew)
+                _practiceLevels.Remove(selected);
+            else if (backup is not null)
+                RestorePracticeLevel(selected, backup);
+            UpdatePracticeTrackerView();
+        }
+    }
+
+    private void ClearPracticeEditor_Click(object sender, RoutedEventArgs e) =>
+        ClearPracticeEditor();
+
+    private void ClearPracticeEditor()
+    {
+        _updatingPracticeEditor = true;
+        try
+        {
+            PracticeLevelsList.SelectedItem = null;
+            PracticeLevelNameBox.Clear();
+            PracticeLevelIdBox.Clear();
+            PracticeNotesBox.Clear();
+            PracticeDifficultyBox.SelectedIndex = 0;
+            PracticeProgressSlider.Value = 0;
+        }
+        finally
+        {
+            _updatingPracticeEditor = false;
+        }
+    }
+
+    private void LogPracticeAttempt_Click(object sender, RoutedEventArgs e)
+    {
+        if (PracticeLevelsList.SelectedItem is not PracticeLevel level)
+        {
+            SetStatus("Select a level before logging an attempt.", true);
+            return;
+        }
+        if (level.Attempts == int.MaxValue)
+        {
+            SetStatus("This level's attempt counter has reached its limit.", true);
+            return;
+        }
+
+        var oldAttempts = level.Attempts;
+        var oldLastPracticedAt = level.LastPracticedAt;
+        level.Attempts++;
+        level.LastPracticedAt = DateTime.Now;
+        if (SavePracticeLevels())
+        {
+            UpdatePracticeTrackerView();
+            SetStatus($"Logged attempt {level.Attempts} for {level.Name}.");
+        }
+        else
+        {
+            level.Attempts = oldAttempts;
+            level.LastPracticedAt = oldLastPracticedAt;
+            UpdatePracticeTrackerView();
+        }
+    }
+
+    private void CompletePracticeLevel_Click(object sender, RoutedEventArgs e)
+    {
+        if (PracticeLevelsList.SelectedItem is not PracticeLevel level)
+        {
+            SetStatus("Select a level to mark complete.", true);
+            return;
+        }
+        var backup = PracticeLevelBackup(level);
+        level.IsCompleted = true;
+        level.BestPercent = 100;
+        level.LastPracticedAt = DateTime.Now;
+        if (SavePracticeLevels())
+        {
+            UpdatePracticeTrackerView();
+            ClearPracticeEditor();
+            SetStatus($"{level.Name} marked complete.");
+        }
+        else
+        {
+            RestorePracticeLevel(level, backup);
+            UpdatePracticeTrackerView();
+        }
+    }
+
+    private void DeletePracticeLevel_Click(object sender, RoutedEventArgs e)
+    {
+        if (PracticeLevelsList.SelectedItem is not PracticeLevel level)
+        {
+            SetStatus("Select a level to remove.", true);
+            return;
+        }
+        if (MessageBox.Show(this, $"Remove \"{level.Name}\" from the practice tracker?",
+                "Remove practice level", MessageBoxButton.YesNo, MessageBoxImage.Warning)
+            != MessageBoxResult.Yes)
+            return;
+
+        var index = _practiceLevels.IndexOf(level);
+        _practiceLevels.RemoveAt(index);
+        if (SavePracticeLevels())
+        {
+            UpdatePracticeTrackerView();
+            ClearPracticeEditor();
+            SetStatus($"Removed {level.Name} from the practice tracker.");
+        }
+        else
+        {
+            _practiceLevels.Insert(index, level);
+            UpdatePracticeTrackerView();
+        }
+    }
+
+    private bool SavePracticeLevels()
+    {
+        try
+        {
+            _practiceLevelStore.Save(_practiceLevels);
+            _practiceLevelStoreAvailable = true;
+            _practiceLevelStoreError = null;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _practiceLevelStoreError = error.Message;
+            ShowError("Could not save practice tracker", error);
+            return false;
+        }
+    }
+
+    private static PracticeLevel PracticeLevelBackup(PracticeLevel level) => new()
+    {
+        Id = level.Id,
+        Name = level.Name,
+        LevelId = level.LevelId,
+        Difficulty = level.Difficulty,
+        BestPercent = level.BestPercent,
+        Attempts = level.Attempts,
+        Notes = level.Notes,
+        AddedAt = level.AddedAt,
+        LastPracticedAt = level.LastPracticedAt,
+        IsCompleted = level.IsCompleted
+    };
+
+    private static void RestorePracticeLevel(PracticeLevel target, PracticeLevel backup)
+    {
+        target.Name = backup.Name;
+        target.LevelId = backup.LevelId;
+        target.Difficulty = backup.Difficulty;
+        target.BestPercent = backup.BestPercent;
+        target.Attempts = backup.Attempts;
+        target.Notes = backup.Notes;
+        target.AddedAt = backup.AddedAt;
+        target.LastPracticedAt = backup.LastPracticedAt;
+        target.IsCompleted = backup.IsCompleted;
+    }
+
+    private void ExportPracticeLevels_Click(object sender, RoutedEventArgs e)
+    {
+        var filtered = GetVisiblePracticeLevels().ToArray();
+        if (filtered.Length == 0)
+        {
+            SetStatus("There are no visible practice levels to export.", true);
+            return;
+        }
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export practice tracker",
+            Filter = "CSV file (*.csv)|*.csv",
+            FileName = $"DashDeck-Practice-{DateTime.Now:yyyyMMdd}.csv",
+            AddExtension = true
+        };
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        try
+        {
+            var rows = new List<string>
+            {
+                "Name,LevelId,Difficulty,BestPercent,Attempts,Completed,AddedAt,LastPracticedAt,Notes"
+            };
+            rows.AddRange(filtered.Select(level =>
+                $"{EscapeCsvField(level.Name)},{EscapeCsvField(level.LevelId)},"
+                + $"{EscapeCsvField(level.Difficulty)},{level.BestPercent},{level.Attempts},"
+                + $"{level.IsCompleted},{EscapeCsvField(level.AddedAt.ToString("O"))},"
+                + $"{EscapeCsvField(level.LastPracticedAt?.ToString("O") ?? "")},"
+                + EscapeCsvField(level.Notes)));
+            File.WriteAllText(dialog.FileName, string.Join(Environment.NewLine, rows),
+                new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            SetStatus($"Exported {filtered.Length} practice level(s).");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowError("Could not export practice tracker", error);
+        }
+    }
+
+    private IEnumerable<PracticeLevel> GetVisiblePracticeLevels()
+    {
+        var query = PracticeSearchBox.Text.Trim();
+        IEnumerable<PracticeLevel> filtered = _practiceLevels.Where(level =>
+            level.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || level.LevelId.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || level.Notes.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || level.Difficulty.Contains(query, StringComparison.OrdinalIgnoreCase));
+        filtered = PracticeStateBox.SelectedIndex switch
+        {
+            1 => filtered.Where(level => !level.IsCompleted),
+            2 => filtered.Where(level => level.IsCompleted),
+            _ => filtered
+        };
+        return PracticeSortBox.SelectedIndex switch
+        {
+            1 => filtered.OrderByDescending(level => level.LastPracticedAt ?? level.AddedAt),
+            2 => filtered.OrderByDescending(level => level.BestPercent)
+                .ThenBy(level => level.Name, StringComparer.OrdinalIgnoreCase),
+            _ => filtered.OrderBy(level => level.Name, StringComparer.OrdinalIgnoreCase)
+        };
+    }
+
+    private static string EscapeCsvField(string value) =>
+        $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+    private void RenderPerformanceHistory()
+    {
+        if (PerformanceCpuLine is null || PerformanceGpuLine is null
+            || PerformanceHistoryCanvas.ActualWidth <= 0
+            || PerformanceHistoryCanvas.ActualHeight <= 0)
+            return;
+
+        var samples = _performanceHistory.ToArray();
+        var width = PerformanceHistoryCanvas.ActualWidth;
+        var height = PerformanceHistoryCanvas.ActualHeight;
+        var cpuPoints = new System.Windows.Media.PointCollection();
+        var gpuPoints = new System.Windows.Media.PointCollection();
+        for (var index = 0; index < samples.Length; index++)
+        {
+            var x = samples.Length == 1 ? width : width * index / (samples.Length - 1);
+            cpuPoints.Add(new Point(x, height * (1 - Math.Clamp(samples[index].Cpu, 0, 100) / 100)));
+            gpuPoints.Add(new Point(x, height * (1 - Math.Clamp(samples[index].Gpu, 0, 100) / 100)));
+        }
+        PerformanceCpuLine.Points = cpuPoints;
+        PerformanceGpuLine.Points = gpuPoints;
+    }
+
+    private static string FormatPercent(double? value) =>
+        value is double percent ? $"{percent:0}%" : "—";
+
+    private static string FormatByteSize(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        var size = (double)bytes;
+        var unit = 0;
+        while (size >= 1024 && unit < units.Length - 1)
+        {
+            size /= 1024;
+            unit++;
+        }
+        return $"{size:0.##} {units[unit]}";
+    }
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        if (duration < TimeSpan.Zero)
+            duration = TimeSpan.Zero;
+        return duration.TotalHours >= 1
+            ? $"{(int)duration.TotalHours}:{duration.Minutes:D2}:{duration.Seconds:D2}"
+            : $"{duration.Minutes}:{duration.Seconds:D2}";
+    }
+
+    private void ShowSelectedInExplorer(IEnumerable<string> paths)
+    {
+        var path = paths.FirstOrDefault();
+        if (path is null)
+        {
+            SetStatus("Select one or more items first.", true);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception error) when (error is InvalidOperationException or ArgumentException
+            or System.ComponentModel.Win32Exception)
+        {
+            ShowError("Could not show the selected item in Explorer", error);
+        }
+    }
+
+    private void CopyPathsToClipboard(IEnumerable<string> paths)
+    {
+        var selectedPaths = paths.ToArray();
+        if (selectedPaths.Length == 0)
+        {
+            SetStatus("Select one or more items first.", true);
+            return;
+        }
+
+        try
+        {
+            Clipboard.SetText(string.Join(Environment.NewLine, selectedPaths));
+            SetStatus($"Copied {selectedPaths.Length} path(s) to the clipboard.");
+        }
+        catch (System.Runtime.InteropServices.ExternalException error)
+        {
+            ShowError("Could not copy paths to the clipboard", error);
+        }
+    }
+
     private void RefreshScreenshotGallery_Click(object sender, RoutedEventArgs e) =>
         RefreshScreenshotGallery();
+
+    private void RefreshRecordingLibrary_Click(object sender, RoutedEventArgs e) =>
+        RefreshRecordingLibrary();
+
+    private void RecordingSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateRecordingLibraryView();
+    }
+
+    private void RecordingSortBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded)
+            UpdateRecordingLibraryView();
+    }
+
+    private void RefreshRecordingLibrary()
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(_settings.RecordingDirectory)
+                || !Directory.Exists(_settings.RecordingDirectory))
+            {
+                _recordingItems = [];
+                UpdateRecordingLibraryView();
+                RecordingLibrarySummaryText.Text = "Recording folder not found.";
+                return;
+            }
+
+            _recordingItems = Directory.EnumerateFiles(_settings.RecordingDirectory, "*.mp4",
+                    System.IO.SearchOption.TopDirectoryOnly)
+                .Select(path =>
+                {
+                    var info = new FileInfo(path);
+                    return new RecordingItem(info.Name, info.FullName, info.LastWriteTime, info.Length);
+                })
+                .OrderByDescending(item => item.Modified)
+                .ToArray();
+            UpdateRecordingLibraryView();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _recordingItems = [];
+            UpdateRecordingLibraryView();
+            RecordingLibrarySummaryText.Text = "Could not read the recording folder.";
+            SetStatus($"Could not load recordings: {error.Message}", true);
+        }
+    }
+
+    private void UpdateRecordingLibraryView()
+    {
+        if (RecordingLibraryList is null)
+            return;
+
+        var query = RecordingSearchBox.Text.Trim();
+        IEnumerable<RecordingItem> filtered = _recordingItems.Where(item =>
+            item.Name.Contains(query, StringComparison.OrdinalIgnoreCase));
+        filtered = RecordingSortBox.SelectedIndex switch
+        {
+            1 => filtered.OrderBy(item => item.Modified),
+            2 => filtered.OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase),
+            3 => filtered.OrderByDescending(item => item.SizeBytes),
+            _ => filtered.OrderByDescending(item => item.Modified)
+        };
+        var visible = filtered.ToArray();
+        RecordingLibraryList.ItemsSource = visible;
+        var totalBytes = _recordingItems.Sum(item => item.SizeBytes);
+        RecordingLibrarySummaryText.Text =
+            $"{visible.Length} shown · {_recordingItems.Length} recording(s) · {FormatByteSize(totalBytes)} total";
+        RecordingLibraryEmptyText.Text = _recordingItems.Length == 0
+            ? "No recordings found. Record a session to see it here."
+            : "No recordings match that search.";
+        RecordingLibraryEmptyState.Visibility = visible.Length == 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void OpenRecordingFolder_Click(object sender, RoutedEventArgs e) =>
+        OpenFolder(_settings.RecordingDirectory);
+
+    private void PlayRecording_Click(object sender, RoutedEventArgs e)
+    {
+        if (RecordingLibraryList.SelectedItems.Cast<RecordingItem>().FirstOrDefault() is not { } recording)
+        {
+            SetStatus("Select a recording to play.", true);
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(recording.FullPath) { UseShellExecute = true });
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException
+            or System.ComponentModel.Win32Exception)
+        {
+            ShowError("Could not play recording", error);
+        }
+    }
+
+    private void RecordingLibraryList_MouseDoubleClick(
+        object sender, System.Windows.Input.MouseButtonEventArgs e) =>
+        PlayRecording_Click(sender, e);
+
+    private void RevealRecording_Click(object sender, RoutedEventArgs e) =>
+        ShowSelectedInExplorer(RecordingLibraryList.SelectedItems
+            .Cast<RecordingItem>()
+            .Select(item => item.FullPath));
+
+    private void ExportRecordings_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = RecordingLibraryList.SelectedItems.Cast<RecordingItem>().ToArray();
+        if (selected.Length == 0)
+        {
+            SetStatus("Select one or more recordings to export.", true);
+            return;
+        }
+
+        var destination = SelectFolder("Choose where to export the selected recordings");
+        if (destination is null)
+            return;
+
+        try
+        {
+            var exported = 0;
+            foreach (var recording in selected)
+            {
+                var name = Path.GetFileNameWithoutExtension(recording.Name);
+                var extension = Path.GetExtension(recording.Name);
+                var destinationPath = Path.Combine(destination, recording.Name);
+                for (var suffix = 2; File.Exists(destinationPath); suffix++)
+                    destinationPath = Path.Combine(destination, $"{name} ({suffix}){extension}");
+                File.Copy(recording.FullPath, destinationPath);
+                exported++;
+            }
+            SetStatus($"Exported {exported} recording(s) to {destination}.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowError("Could not export selected recordings", error);
+        }
+    }
+
+    private void DeleteRecordings_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = RecordingLibraryList.SelectedItems.Cast<RecordingItem>().ToArray();
+        if (selected.Length == 0)
+        {
+            SetStatus("Select one or more recordings to delete.", true);
+            return;
+        }
+        if (MessageBox.Show(this,
+                $"Send {selected.Length} selected recording(s) to the Recycle Bin?",
+                "Delete recordings", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            return;
+
+        try
+        {
+            foreach (var recording in selected)
+                FileSystem.DeleteFile(recording.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+            RefreshRecordingLibrary();
+            SetStatus($"Moved {selected.Length} recording(s) to the Recycle Bin.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            RefreshRecordingLibrary();
+            ShowError("Could not delete selected recordings", error);
+        }
+    }
 
     private void ScreenshotSearchBox_TextChanged(object sender, TextChangedEventArgs e) =>
         UpdateScreenshotGalleryView();
@@ -1327,25 +2738,63 @@ public partial class MainWindow : Window
 
     private void DeleteScreenshot_Click(object sender, RoutedEventArgs e)
     {
-        if (ScreenshotGalleryList.SelectedItem is not ScreenshotItem screenshot)
+        var selected = ScreenshotGalleryList.SelectedItems.Cast<ScreenshotItem>().ToArray();
+        if (selected.Length == 0)
         {
-            SetStatus("Select a screenshot first.", true);
+            SetStatus("Select one or more screenshots first.", true);
             return;
         }
 
-        if (MessageBox.Show(this, $"Send \"{screenshot.Name}\" to the Recycle Bin?",
-            "Delete screenshot", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (MessageBox.Show(this,
+                $"Send {selected.Length} selected screenshot(s) to the Recycle Bin?",
+                "Delete screenshots", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             return;
 
         try
         {
-            FileSystem.DeleteFile(screenshot.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
+            foreach (var screenshot in selected)
+                FileSystem.DeleteFile(screenshot.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
             RefreshScreenshotGallery();
-            SetStatus($"Moved {screenshot.Name} to the Recycle Bin.");
+            SetStatus($"Moved {selected.Length} screenshot(s) to the Recycle Bin.");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            ShowError("Could not delete screenshot", error);
+            RefreshScreenshotGallery();
+            ShowError("Could not delete selected screenshots", error);
+        }
+    }
+
+    private void ExportSelectedScreenshots_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = ScreenshotGalleryList.SelectedItems.Cast<ScreenshotItem>().ToArray();
+        if (selected.Length == 0)
+        {
+            SetStatus("Select one or more screenshots to export.", true);
+            return;
+        }
+
+        var destination = SelectFolder("Choose where to export the selected screenshots");
+        if (destination is null)
+            return;
+
+        try
+        {
+            var exported = 0;
+            foreach (var screenshot in selected)
+            {
+                var name = Path.GetFileNameWithoutExtension(screenshot.Name);
+                var extension = Path.GetExtension(screenshot.Name);
+                var destinationPath = Path.Combine(destination, screenshot.Name);
+                for (var suffix = 2; File.Exists(destinationPath); suffix++)
+                    destinationPath = Path.Combine(destination, $"{name} ({suffix}){extension}");
+                File.Copy(screenshot.FullPath, destinationPath);
+                exported++;
+            }
+            SetStatus($"Exported {exported} screenshot(s) to {destination}.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowError("Could not export selected screenshots", error);
         }
     }
 
@@ -2451,7 +3900,10 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        if (_activeGameSessionStartedAt is not null)
+            CompleteActiveGameSession(DateTime.Now);
         _gameStatusTimer.Stop();
+        _focusTimer.Stop();
         _notificationTimer.Stop();
         _texturePackCancellation?.Cancel();
         _globalOverlayHotkey?.Dispose();
@@ -2547,10 +3999,12 @@ public partial class MainWindow : Window
                 true, elapsed: _recordingStopwatch.Elapsed, paused: _recordingPaused);
         if (_gameRunning)
         {
-            if (_gameOverlay.IsVisible)
+            GameMetrics? metrics = null;
+            if (_gameOverlay.IsVisible || PerformancePage.Visibility == Visibility.Visible)
+                metrics = GetGameMetrics();
+            if (_gameOverlay.IsVisible && metrics is not null)
             {
                 _gameOverlay.SetGameState(true, _gameProcessController.IsFrozen);
-                var metrics = GetGameMetrics();
                 _gameOverlay.SetGameInfo(
                     metrics.StartedAt,
                     metrics.MemoryBytes,
@@ -2560,9 +4014,13 @@ public partial class MainWindow : Window
                     metrics.FrameTimeMilliseconds,
                     metrics.Error);
             }
+            if (PerformancePage.Visibility == Visibility.Visible && metrics is not null)
+                UpdatePerformanceMetrics(metrics);
             return;
         }
 
+        if (PerformancePage.Visibility == Visibility.Visible)
+            SetPerformanceNotRunning();
         if (_gameOverlay.IsVisible)
         {
             if (_recordingPath is not null)
@@ -3010,6 +4468,8 @@ public partial class MainWindow : Window
                 audioRecorder.Dispose();
             _recordingStopwatch.Reset();
             _recordingStopping = false;
+            if (RecordingsPage.Visibility == Visibility.Visible)
+                RefreshRecordingLibrary();
         }
     }
 
@@ -3440,6 +4900,10 @@ public partial class MainWindow : Window
 
         var runningGames = Process.GetProcessesByName("GeometryDash");
         var isRunning = runningGames.Length > 0;
+        if (isRunning && !_gameRunning)
+            _activeGameSessionStartedAt = DateTime.Now;
+        else if (!isRunning && _gameRunning)
+            CompleteActiveGameSession(DateTime.Now);
         _gameRunning = isRunning;
         foreach (var game in runningGames)
             game.Dispose();
@@ -3560,6 +5024,202 @@ public partial class MainWindow : Window
 
     private void OpenGeodeSite_Click(object sender, RoutedEventArgs e) =>
         OpenUrl("https://geode-sdk.org/");
+
+    private async void CheckAppUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        CheckAppUpdateButton.IsEnabled = false;
+        AppUpdateStatusText.Text = "Checking GitHub releases…";
+        string? stagingDirectory = null;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            using var request = new HttpRequestMessage(HttpMethod.Get,
+                "https://api.github.com/repos/GrahamL45/DashDeck/releases/latest");
+            request.Headers.Accept.ParseAdd("application/vnd.github+json");
+            request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+            using var response = await Http.SendAsync(request, timeout.Token);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            using var document = await JsonDocument.ParseAsync(stream);
+            var root = document.RootElement;
+            var tag = root.GetProperty("tag_name").GetString()?.Trim();
+            if (string.IsNullOrWhiteSpace(tag))
+                throw new InvalidDataException("The latest release has no version tag.");
+
+            var installed = typeof(MainWindow).Assembly.GetName().Version
+                ?? new Version(1, 1, 0);
+            var latest = ParseReleaseVersion(tag);
+            if (latest is null)
+                throw new InvalidDataException($"Release version \"{tag}\" is not a valid version number.");
+
+            if (latest <= installed)
+            {
+                AppUpdateStatusText.Text =
+                    $"Installed version: {FormatVersion(installed)} · up to date";
+                SetStatus("DashDeck is up to date.");
+                return;
+            }
+
+            if (_busy || _recordingPath is not null || _recordingStopping)
+                throw new InvalidOperationException("Finish the current operation or recording before updating DashDeck.");
+
+            var asset = root.GetProperty("assets").EnumerateArray()
+                .FirstOrDefault(candidate =>
+                    string.Equals(candidate.GetProperty("name").GetString(), "DashDeck.exe",
+                        StringComparison.OrdinalIgnoreCase));
+            if (asset.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("The latest DashDeck release does not contain DashDeck.exe.");
+
+            var downloadUrl = asset.GetProperty("browser_download_url").GetString();
+            var digest = asset.GetProperty("digest").GetString();
+            var assetSize = asset.GetProperty("size").GetInt64();
+            if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var assetUri)
+                || assetUri.Scheme != Uri.UriSchemeHttps
+                || !assetUri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+                || !assetUri.AbsolutePath.StartsWith(
+                    "/GrahamL45/DashDeck/releases/download/", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The release executable URL is not an official DashDeck GitHub asset.");
+            if (assetSize is <= 0 or > 250L * 1024 * 1024)
+                throw new InvalidDataException("The release executable has an unexpected file size.");
+            if (digest is null || !Regex.IsMatch(digest, "^sha256:[0-9a-f]{64}$", RegexOptions.IgnoreCase))
+                throw new InvalidDataException("GitHub did not provide a valid SHA-256 digest for the release executable.");
+
+            var executablePath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(executablePath)
+                || !Path.GetFileName(executablePath).Equals("DashDeck.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Could not locate the running DashDeck executable to update.");
+
+            AppUpdateStatusText.Text = $"Downloading DashDeck {FormatVersion(latest)}…";
+            stagingDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DashDeck", "updates", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingDirectory);
+            var stagedExecutable = Path.Combine(stagingDirectory, "DashDeck.exe");
+            using (var downloadRequest = new HttpRequestMessage(HttpMethod.Get, assetUri))
+            using (var downloadResponse = await Http.SendAsync(
+                       downloadRequest, HttpCompletionOption.ResponseHeadersRead, timeout.Token))
+            {
+                downloadResponse.EnsureSuccessStatusCode();
+                if (downloadResponse.Content.Headers.ContentLength is long contentLength
+                    && contentLength != assetSize)
+                    throw new InvalidDataException("The release executable size did not match GitHub's release metadata.");
+                await using var downloadStream = await downloadResponse.Content.ReadAsStreamAsync(timeout.Token);
+                await using var output = new FileStream(stagedExecutable, FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
+                await downloadStream.CopyToAsync(output, timeout.Token);
+            }
+
+            var actualSize = new FileInfo(stagedExecutable).Length;
+            if (actualSize != assetSize)
+                throw new InvalidDataException("The downloaded executable size did not match GitHub's release metadata.");
+            await using var verifyStream = File.OpenRead(stagedExecutable);
+            var actualDigest = await SHA256.HashDataAsync(verifyStream, timeout.Token);
+            var expectedDigest = Convert.FromHexString(digest["sha256:".Length..]);
+            if (!CryptographicOperations.FixedTimeEquals(actualDigest, expectedDigest))
+                throw new InvalidDataException("The downloaded executable failed GitHub's SHA-256 checksum.");
+
+            var updateScriptPath = Path.Combine(Path.GetTempPath(), $"DashDeck-update-{Guid.NewGuid():N}.ps1");
+            var backupDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DashDeck", "updates", "previous");
+            Directory.CreateDirectory(backupDirectory);
+            var backupPath = Path.Combine(backupDirectory,
+                $"DashDeck-{FormatVersion(installed)}-{Guid.NewGuid():N}.exe");
+            var replacementPath = $"{executablePath}.new";
+            var escapedTarget = EscapePowerShellLiteral(executablePath);
+            var escapedStaged = EscapePowerShellLiteral(stagedExecutable);
+            var escapedReplacement = EscapePowerShellLiteral(replacementPath);
+            var escapedBackup = EscapePowerShellLiteral(backupPath);
+            var escapedStageDirectory = EscapePowerShellLiteral(stagingDirectory);
+            var escapedDigest = digest["sha256:".Length..];
+            var updateScript = $$"""
+                $ErrorActionPreference = 'Stop'
+                $target = '{{escapedTarget}}'
+                $staged = '{{escapedStaged}}'
+                $replacement = '{{escapedReplacement}}'
+                $backup = '{{escapedBackup}}'
+                $stageDirectory = '{{escapedStageDirectory}}'
+                $expectedHash = '{{escapedDigest}}'
+                try {
+                    Wait-Process -Id {{Environment.ProcessId}} -ErrorAction SilentlyContinue
+                    Copy-Item -LiteralPath $target -Destination $backup
+                    Copy-Item -LiteralPath $staged -Destination $replacement -Force
+                    if ((Get-FileHash -LiteralPath $replacement -Algorithm SHA256).Hash -ne $expectedHash) {
+                        throw 'The staged executable checksum changed before installation.'
+                    }
+                    Move-Item -LiteralPath $replacement -Destination $target -Force
+                    Start-Process -FilePath $target
+                }
+                catch {
+                    if (Test-Path -LiteralPath $backup) {
+                        Copy-Item -LiteralPath $backup -Destination $target -Force
+                    }
+                    if (Test-Path -LiteralPath $target) {
+                        Start-Process -FilePath $target
+                    }
+                    Add-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'DashDeck\update-error.txt') -Value $_
+                    exit 1
+                }
+                try {
+                    Start-Sleep -Seconds 2
+                    Remove-Item -LiteralPath $stageDirectory -Recurse -Force
+                }
+                catch {
+                    Add-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'DashDeck\update-error.txt') -Value $_
+                }
+                """;
+            await File.WriteAllTextAsync(updateScriptPath, updateScript, timeout.Token);
+            var updater = new ProcessStartInfo(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    "WindowsPowerShell", "v1.0", "powershell.exe"))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            updater.ArgumentList.Add("-NoProfile");
+            updater.ArgumentList.Add("-WindowStyle");
+            updater.ArgumentList.Add("Hidden");
+            updater.ArgumentList.Add("-File");
+            updater.ArgumentList.Add(updateScriptPath);
+            if (Process.Start(updater) is null)
+                throw new InvalidOperationException("Could not start the DashDeck updater.");
+
+            AppUpdateStatusText.Text = $"Installing {FormatVersion(latest)} and restarting…";
+            SetStatus($"Installing DashDeck {FormatVersion(latest)}. The app will restart automatically.");
+            _allowClose = true;
+            Close();
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or UnauthorizedAccessException
+            or InvalidDataException or InvalidOperationException or JsonException or CryptographicException
+            or FormatException or ArgumentException or System.ComponentModel.Win32Exception
+            or OperationCanceledException)
+        {
+            var installed = typeof(MainWindow).Assembly.GetName().Version ?? new Version(1, 1, 0);
+            AppUpdateStatusText.Text = $"Installed version: {FormatVersion(installed)} · update failed";
+            ShowError("Could not check for or install the DashDeck update", error);
+        }
+        finally
+        {
+            if (!_allowClose)
+                CheckAppUpdateButton.IsEnabled = true;
+        }
+    }
+
+    private static Version? ParseReleaseVersion(string tag)
+    {
+        var value = tag.Trim();
+        if (value.StartsWith('v'))
+            value = value[1..];
+        value = value.Split('-', '+')[0];
+        return Version.TryParse(value, out var version) ? version : null;
+    }
+
+    private static string FormatVersion(Version version) =>
+        $"{version.Major}.{version.Minor}.{Math.Max(version.Build, 0)}";
+
+    private static string EscapePowerShellLiteral(string value) =>
+        value.Replace("'", "''", StringComparison.Ordinal);
 
     private static void OpenUrl(string url) =>
         Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
