@@ -88,6 +88,8 @@ public partial class MainWindow : Window
     private bool _gameRunning;
     private bool _sayoDeviceInitialized;
     private bool _sayoDeviceInitializing;
+    private bool _youTubeMusicInitialized;
+    private bool _youTubeMusicInitializing;
     private bool _sayoDeviceFullscreen;
     private WindowStyle _windowStyleBeforeSayoFullscreen;
     private WindowState _windowStateBeforeSayoFullscreen;
@@ -303,6 +305,11 @@ public partial class MainWindow : Window
         ShowPage(SayoDevicePage, SayoDeviceNav);
         await InitializeSayoDeviceAsync();
     }
+    private async void YouTubeMusicNav_Click(object sender, RoutedEventArgs e)
+    {
+        ShowPage(YouTubeMusicPage, YouTubeMusicNav);
+        await InitializeYouTubeMusicAsync();
+    }
     private void ScreenshotsNav_Click(object sender, RoutedEventArgs e)
     {
         ShowPage(ScreenshotsPage, ScreenshotsNav);
@@ -395,6 +402,137 @@ public partial class MainWindow : Window
         }
 
         return userDataFolder;
+    }
+
+    private async Task InitializeYouTubeMusicAsync()
+    {
+        if (_youTubeMusicInitialized || _youTubeMusicInitializing)
+            return;
+
+        _youTubeMusicInitializing = true;
+        YouTubeMusicStatusText.Text = "Starting the YouTube Music player…";
+        try
+        {
+            var userDataFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DashDeck", "YouTubeMusicWebView2");
+            Directory.CreateDirectory(userDataFolder);
+            var environment = await CoreWebView2Environment.CreateAsync(
+                userDataFolder: userDataFolder);
+            await YouTubeMusicWebView.EnsureCoreWebView2Async(environment);
+            var coreWebView = YouTubeMusicWebView.CoreWebView2
+                ?? throw new InvalidOperationException("The YouTube Music browser did not initialize.");
+            coreWebView.NavigationStarting += YouTubeMusic_NavigationStarting;
+            coreWebView.NavigationCompleted += YouTubeMusic_NavigationCompleted;
+            coreWebView.HistoryChanged += YouTubeMusic_HistoryChanged;
+            coreWebView.NewWindowRequested += YouTubeMusic_NewWindowRequested;
+            _youTubeMusicInitialized = true;
+            coreWebView.Navigate("https://music.youtube.com/");
+        }
+        catch (Exception error) when (error is InvalidOperationException or UnauthorizedAccessException
+            or IOException or ArgumentException or System.ComponentModel.Win32Exception
+            or System.Runtime.InteropServices.COMException)
+        {
+            YouTubeMusicStatusText.Text = $"Could not start YouTube Music: {error.Message}";
+        }
+        finally
+        {
+            _youTubeMusicInitializing = false;
+            UpdateYouTubeMusicNavigationButtons();
+        }
+    }
+
+    private void YouTubeMusic_NavigationStarting(
+        object? sender,
+        CoreWebView2NavigationStartingEventArgs e)
+    {
+        if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
+            && IsYouTubeMusicTrustedUri(uri))
+        {
+            YouTubeMusicStatusText.Text = "Loading YouTube Music…";
+            return;
+        }
+
+        e.Cancel = true;
+        YouTubeMusicStatusText.Text = "Blocked navigation outside YouTube and Google. Use Open in browser if intended.";
+    }
+
+    private void YouTubeMusic_NavigationCompleted(
+        object? sender,
+        CoreWebView2NavigationCompletedEventArgs e)
+    {
+        YouTubeMusicStatusText.Text = e.IsSuccess
+            ? "YouTube Music is ready. Sign in if needed; playback follows YouTube Music account and region availability."
+            : $"Could not load YouTube Music ({e.WebErrorStatus}). Check your connection or open it in your browser.";
+        UpdateYouTubeMusicNavigationButtons();
+    }
+
+    private void YouTubeMusic_HistoryChanged(object? sender, object e) =>
+        UpdateYouTubeMusicNavigationButtons();
+
+    private void YouTubeMusic_NewWindowRequested(
+        object? sender,
+        CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
+            && IsYouTubeMusicTrustedUri(uri))
+        {
+            YouTubeMusicWebView.CoreWebView2?.Navigate(uri.AbsoluteUri);
+            return;
+        }
+
+        YouTubeMusicStatusText.Text = "A new window outside YouTube and Google was blocked.";
+    }
+
+    private static bool IsYouTubeMusicTrustedUri(Uri uri)
+    {
+        if (uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+        var host = uri.IdnHost;
+        return host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("google.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".google.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void YouTubeMusicBack_Click(object sender, RoutedEventArgs e)
+    {
+        if (YouTubeMusicWebView.CoreWebView2?.CanGoBack == true)
+            YouTubeMusicWebView.CoreWebView2.GoBack();
+    }
+
+    private void YouTubeMusicForward_Click(object sender, RoutedEventArgs e)
+    {
+        if (YouTubeMusicWebView.CoreWebView2?.CanGoForward == true)
+            YouTubeMusicWebView.CoreWebView2.GoForward();
+    }
+
+    private void YouTubeMusicReload_Click(object sender, RoutedEventArgs e) =>
+        YouTubeMusicWebView.CoreWebView2?.Reload();
+
+    private void OpenYouTubeMusicInBrowser_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://music.youtube.com/")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception error) when (error is InvalidOperationException or ArgumentException
+            or System.ComponentModel.Win32Exception)
+        {
+            ShowError("Could not open YouTube Music in your browser", error);
+        }
+    }
+
+    private void UpdateYouTubeMusicNavigationButtons()
+    {
+        var coreWebView = YouTubeMusicWebView.CoreWebView2;
+        YouTubeMusicBackButton.IsEnabled = coreWebView?.CanGoBack == true;
+        YouTubeMusicForwardButton.IsEnabled = coreWebView?.CanGoForward == true;
+        YouTubeMusicReloadButton.IsEnabled = _youTubeMusicInitialized;
     }
 
     private void SayoDevice_NavigationStarting(
@@ -512,7 +650,7 @@ public partial class MainWindow : Window
             SayoDevicePage.Height = height;
     }
 
-    private void MainWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private async void MainWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
         if (_sayoDeviceFullscreen && e.Key == System.Windows.Input.Key.Escape)
         {
@@ -535,6 +673,12 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 ShowPage(PracticePage, PracticeNav);
                 UpdatePracticeTrackerView();
+            }
+            else if (e.Key == System.Windows.Input.Key.M)
+            {
+                e.Handled = true;
+                ShowPage(YouTubeMusicPage, YouTubeMusicNav);
+                await InitializeYouTubeMusicAsync();
             }
             return;
         }
@@ -1108,6 +1252,7 @@ public partial class MainWindow : Window
         PackInstallerPage.Visibility = Visibility.Collapsed;
         ToolkitPage.Visibility = Visibility.Collapsed;
         SayoDevicePage.Visibility = Visibility.Collapsed;
+        YouTubeMusicPage.Visibility = Visibility.Collapsed;
         ScreenshotsPage.Visibility = Visibility.Collapsed;
         RecordingsPage.Visibility = Visibility.Collapsed;
         PerformancePage.Visibility = Visibility.Collapsed;
@@ -1123,6 +1268,7 @@ public partial class MainWindow : Window
         PackInstallerNav.Background = Brushes.Transparent;
         ToolkitNav.Background = Brushes.Transparent;
         SayoDeviceNav.Background = Brushes.Transparent;
+        YouTubeMusicNav.Background = Brushes.Transparent;
         ScreenshotsNav.Background = Brushes.Transparent;
         SettingsNav.Background = Brushes.Transparent;
         RecordingsNav.Background = Brushes.Transparent;

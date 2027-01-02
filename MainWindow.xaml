@@ -47,6 +47,9 @@
                     <Button x:Name="SayoDeviceNav" Style="{StaticResource NavButton}" Click="SayoDeviceNav_Click">
                         <StackPanel Orientation="Horizontal"><TextBlock Text="◉" Width="25" Foreground="#A8B9C9"/><TextBlock Text="SayoDevice"/></StackPanel>
                     </Button>
+                    <Button x:Name="YouTubeMusicNav" Style="{StaticResource NavButton}" Click="YouTubeMusicNav_Click">
+                        <StackPanel Orientation="Horizontal"><TextBlock Text="♫" Width="25" Foreground="#A8B9C9"/><TextBlock Text="YouTube Music"/></StackPanel>
+                    </Button>
                     <Button x:Name="ScreenshotsNav" Style="{StaticResource NavButton}" Click="ScreenshotsNav_Click">
                         <StackPanel Orientation="Horizontal"><TextBlock Text="▣" Width="25" Foreground="#A8B9C9"/><TextBlock Text="Screenshots"/></StackPanel>
                     </Button>
@@ -864,6 +867,50 @@
                                     HorizontalAlignment="Right" VerticalAlignment="Top"
                                     Margin="12" Visibility="Collapsed"
                                     Click="ToggleSayoDeviceFullscreen_Click"/>
+                        </Grid>
+
+                        <Grid x:Name="YouTubeMusicPage" Height="660" Visibility="Collapsed">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <StackPanel Grid.Row="0" Margin="0,0,0,14">
+                                <TextBlock Text="YouTube Music" FontSize="30" FontWeight="Bold" Foreground="White"/>
+                                <TextBlock Text="Listen using YouTube Music’s official web player. Sign in with your Google account if needed."
+                                           FontSize="14" Foreground="{DynamicResource MutedBrush}"
+                                           Margin="0,7,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <Grid x:Name="YouTubeMusicToolbar" Grid.Row="1" Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="YouTubeMusicStatusText" Text="Open this page to connect."
+                                           Foreground="{DynamicResource MutedBrush}"
+                                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                <Button x:Name="YouTubeMusicBackButton" Grid.Column="1" Content="←"
+                                        ToolTip="Back" Style="{StaticResource SecondaryButton}"
+                                        Padding="12,7" IsEnabled="False" Click="YouTubeMusicBack_Click"/>
+                                <Button x:Name="YouTubeMusicForwardButton" Grid.Column="2" Content="→"
+                                        ToolTip="Forward" Style="{StaticResource SecondaryButton}"
+                                        Padding="12,7" Margin="6,0,0,0" IsEnabled="False"
+                                        Click="YouTubeMusicForward_Click"/>
+                                <Button x:Name="YouTubeMusicReloadButton" Grid.Column="3" Content="Reload"
+                                        Style="{StaticResource SecondaryButton}" Margin="6,0,0,0"
+                                        IsEnabled="False"
+                                        Click="YouTubeMusicReload_Click"/>
+                                <Button Grid.Column="4" Content="Open in browser"
+                                        Style="{StaticResource SecondaryButton}" Margin="6,0,0,0"
+                                        Click="OpenYouTubeMusicInBrowser_Click"/>
+                            </Grid>
+                            <Border Grid.Row="2" Background="#0E151E" BorderBrush="#2B3A4B"
+                                    BorderThickness="1" CornerRadius="10" ClipToBounds="True">
+                                <wv2:WebView2 x:Name="YouTubeMusicWebView"/>
+                            </Border>
                         </Grid>
 
                         <Grid x:Name="ScreenshotsPage" Visibility="Collapsed">
